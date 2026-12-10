@@ -1,0 +1,129 @@
+# Fabrication mensuelle des index de recherche d'adresses hors ligne de la
+# France (Base Adresse Nationale + lieux OpenStreetMap), publiés dans une
+# Release du dépôt. Trois niveaux téléchargeables séparément par l'application.
+name: Recherche d'adresses France
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 4 * *' # le 4 de chaque mois, 2 h UTC
+
+permissions:
+  contents: write
+
+env:
+  BAN_URL: https://adresse.data.gouv.fr/data/ban/adresses/latest/addok
+  PBF_URL: https://download.geofabrik.de/europe/france-latest.osm.pbf
+  PART_MB: 1500
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Libérer de l'espace disque
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo mkdir -p /mnt/work && sudo chown "$USER" /mnt/work
+          df -h / /mnt
+
+      - name: Télécharger la Base Adresse Nationale (format Addok, par département)
+        working-directory: /mnt/work
+        run: |
+          mkdir -p ban
+          curl -fsSL "$BAN_URL/" | grep -oE 'adresses-addok-[0-9AB]+\.ndjson\.gz' | sort -u > ban/liste.txt
+          wc -l ban/liste.txt
+          test "$(wc -l < ban/liste.txt)" -ge 95
+          while read -r f; do curl -fsSL --retry 3 -o "ban/$f" "$BAN_URL/$f"; done < ban/liste.txt
+          curl -fsSI "$BAN_URL/$(head -1 ban/liste.txt)" | awk -F': ' 'tolower($1)=="last-modified"{print $2}' | tr -d '\r' > ban_date.txt
+          du -sh ban; cat ban_date.txt
+
+      - name: Télécharger l'extrait OpenStreetMap et extraire les lieux
+        working-directory: /mnt/work
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+          curl -fsSL -o france.osm.pbf "$PBF_URL"
+          curl -fsSL "$PBF_URL.md5" | awk '{print $1"  france.osm.pbf"}' | md5sum -c -
+          curl -fsSI "$PBF_URL" | awk -F': ' 'tolower($1)=="last-modified"{print $2}' | tr -d '\r' > osm_date.txt
+          osmium tags-filter france.osm.pbf \
+            nwr/amenity nwr/shop nwr/tourism nwr/leisure nwr/office nwr/healthcare \
+            nwr/railway=station,halt nwr/aeroway=aerodrome -o lieux.osm.pbf
+          rm france.osm.pbf
+          osmium export lieux.osm.pbf -f geojsonseq --geometry-types=point,polygon -o lieux.geojsonseq
+          rm lieux.osm.pbf
+          ls -l lieux.geojsonseq; cat osm_date.txt
+
+      - name: Fabriquer les index
+        working-directory: /mnt/work
+        run: |
+          TAG="recherche-$(date -u +%Y-%m-%d)"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          S="$GITHUB_WORKSPACE/build_search_index.py"
+          python3 "$S" communes communes.sqlite "$TAG" ban/adresses-addok-*.ndjson.gz
+          python3 "$S" numeros numeros.sqlite "$TAG" communes.sqlite ban/adresses-addok-*.ndjson.gz
+          python3 "$S" lieux lieux.sqlite "$TAG" communes.sqlite lieux.geojsonseq
+          rm -rf ban lieux.geojsonseq
+          ls -l *.sqlite
+
+      - name: Compresser, découper, manifeste
+        working-directory: /mnt/work
+        run: |
+          mkdir -p out
+          python3 - "$TAG" <<'EOF'
+          import datetime, glob, gzip, hashlib, json, os, shutil, sys
+          tag = sys.argv[1]
+          part_bytes = int(os.environ['PART_MB']) << 20
+
+          def sha(path):
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b''):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          packs = {}
+          for pack in ('communes', 'lieux', 'numeros'):
+              db = f'{pack}.sqlite'
+              size, digest = os.path.getsize(db), sha(db)
+              parts = []
+              with open(db, 'rb') as src:
+                  i = 0
+                  while True:
+                      chunk = src.read(part_bytes)
+                      if not chunk:
+                          break
+                      name = f'{pack}.sqlite.part{i:02d}.gz'
+                      with gzip.open(f'out/{name}', 'wb', compresslevel=6) as g:
+                          g.write(chunk)
+                      parts.append({'name': name, 'size': os.path.getsize(f'out/{name}'), 'sha256': sha(f'out/{name}')})
+                      i += 1
+              os.remove(db)
+              packs[pack] = {'dbSize': size, 'dbSha256': digest, 'parts': parts}
+          manifest = {
+              'format': 1,
+              'region': 'france',
+              'tag': tag,
+              'banDate': open('ban_date.txt').read().strip(),
+              'osmDate': open('osm_date.txt').read().strip(),
+              'builtAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'packs': packs,
+          }
+          json.dump(manifest, open('out/manifest.json', 'w'), indent=1)
+          print(json.dumps(manifest, indent=1))
+          EOF
+          ls -l out
+
+      - name: Publier la Release
+        working-directory: /mnt/work
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" out/* --latest \
+            --title "Recherche France — $TAG" \
+            --notes "Index de recherche hors ligne de la France. Adresses : Base Adresse Nationale ($(jq -r .banDate out/manifest.json)), Licence Ouverte 2.0. Lieux : © contributeurs OpenStreetMap ($(jq -r .osmDate out/manifest.json)), licence ODbL."
+          # Deux versions gardées au plus.
+          gh release list --limit 50 --json tagName --jq '.[].tagName' | grep '^recherche-' | sort -r | tail -n +3 \
+            | xargs -r -I{} gh release delete {} --yes --cleanup-tag
