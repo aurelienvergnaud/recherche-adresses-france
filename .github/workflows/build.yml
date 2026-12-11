@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Libérer de l'espace disque
         run: |
@@ -46,7 +46,9 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
           curl -fsSL -o france.osm.pbf "$PBF_URL"
           curl -fsSL "$PBF_URL.md5" | awk '{print $1"  france.osm.pbf"}' | md5sum -c -
-          curl -fsSI "$PBF_URL" | awk -F': ' 'tolower($1)=="last-modified"{print $2}' | tr -d '\r' > osm_date.txt
+          # Date des données : en-tête du fichier (la requête HEAD de Geofabrik n'en donne pas).
+          osmium fileinfo -g header.option.osmosis_replication_timestamp france.osm.pbf > osm_date.txt || true
+          [ -s osm_date.txt ] || curl -fsSIL "$PBF_URL" | awk -F': ' 'tolower($1)=="last-modified"{print $2}' | tail -1 | tr -d '\r' > osm_date.txt
           osmium tags-filter france.osm.pbf \
             nwr/amenity nwr/shop nwr/tourism nwr/leisure nwr/office nwr/healthcare \
             nwr/railway=station,halt nwr/aeroway=aerodrome -o lieux.osm.pbf
